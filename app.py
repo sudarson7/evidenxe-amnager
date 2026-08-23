@@ -35,29 +35,13 @@ def login_required(f):
         return f(*args, **kwargs)
     return decorated_function
 
-# Send OTP via Email ONLY
+# Send OTP via Email using HTTP API (to bypass Render SMTP blocks)
 def send_otp(email):
     otp = str(random.randint(100000, 999999))
     session["otp"] = otp
     session["otp_email"] = email
 
-    msg = Message(
-        subject=f"Evidence Verification System - Login OTP",
-        sender=app.config.get("MAIL_DEFAULT_SENDER", app.config["MAIL_USERNAME"]),
-        recipients=[email]
-    )
-
-    msg.body = f"""Hello,
-
-Your 6-digit OTP for Evidence Verification System login is: {otp}
-
-This OTP is valid for your current login session. Do not share this OTP with anyone.
-
-Regards,
-Blockchain Evidence Management Team
-"""
-
-    msg.html = f"""
+    html_content = f"""
     <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff;">
         <div style="text-align: center; margin-bottom: 20px;">
             <h2 style="color: #06b6d4; margin: 0;">🛡️ EVIDENCE CHAIN</h2>
@@ -72,10 +56,30 @@ Blockchain Evidence Management Team
     </div>
     """
 
+    api_key = os.getenv("RESEND_API_KEY")
+    
+    # If no API key is provided (e.g. testing locally or before setting up Resend), just log it
+    if not api_key:
+        print(f"\n{'='*40}\n[TESTING MODE] OTP for {email}: {otp}\n{'='*40}\n")
+        return True, f"OTP logged to server console (Setup Resend API key to send actual emails)."
+
     try:
-        mail.send(msg)
-        print(f"[EMAIL DISPATCH] OTP email successfully sent via Gmail SMTP to {email}")
-        return True, f"OTP sent to {email}. Check your Gmail inbox."
+        import requests
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json"
+        }
+        payload = {
+            "from": "Acme <onboarding@resend.dev>", # Replace with your verified domain in production
+            "to": [email],
+            "subject": "Evidence Verification System - Login OTP",
+            "html": html_content
+        }
+        response = requests.post("https://api.resend.com/emails", headers=headers, json=payload, timeout=10)
+        response.raise_for_status()
+        
+        print(f"[EMAIL DISPATCH] OTP email successfully sent via Resend API to {email}")
+        return True, f"OTP sent to {email}."
     except Exception as e:
         print(f"[EMAIL ERROR] Failed to send email to {email}: {e}")
         return False, f"Failed to deliver email: {str(e)}"

@@ -60,7 +60,7 @@ def send_otp(email):
     
     # If no API key is provided (e.g. testing locally or before setting up Resend), just log it
     if not api_key:
-        print(f"\n{'='*40}\n[TESTING MODE] OTP for {email}: {otp}\n{'='*40}\n")
+        print(f"\n{'='*40}\n[TESTING MODE] OTP for {email}: {otp}\n{'='*40}\n", flush=True)
         return True, f"OTP logged to server console (Setup Resend API key to send actual emails)."
 
     try:

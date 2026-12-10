@@ -1,13 +1,14 @@
 import os
 import random
 import hashlib
+import logging
 from datetime import datetime
 from functools import wraps
 
+import resend
 from flask import (
     Flask, render_template, request, jsonify, redirect, url_for, session, send_from_directory
 )
-from flask_mail import Mail, Message
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
 
@@ -16,8 +17,8 @@ import database
 
 app = Flask(__name__)
 app.config.from_object(Config)
+app.logger.setLevel(logging.INFO)
 
-mail = Mail(app)
 os.makedirs(app.config["UPLOAD_FOLDER"], exist_ok=True)
 
 # Helper function to get database connection
@@ -35,13 +36,34 @@ def login_required(f):
         return f(*args, **kwargs)
     return decorated_function
 
-# Send OTP via Email using HTTP API (to bypass Render SMTP blocks)
+# Send OTP via Email ONLY
 def send_otp(email):
     otp = str(random.randint(100000, 999999))
     session["otp"] = otp
     session["otp_email"] = email
 
-    html_content = f"""
+    api_key = app.config.get("RESEND_API_KEY") or os.getenv("RESEND_API_KEY")
+    if not api_key:
+        app.logger.error(
+            "[EMAIL ERROR] RESEND_API_KEY environment variable is not set. Unable to send OTP to %s.",
+            email,
+        )
+        return False, "Email service is not configured. Missing RESEND_API_KEY."
+
+    resend.api_key = api_key
+    from_email = app.config.get("RESEND_FROM_EMAIL", "onboarding@resend.dev")
+
+    text_body = f"""Hello,
+
+Your 6-digit OTP for Evidence Verification System login is: {otp}
+
+This OTP is valid for your current login session. Do not share this OTP with anyone.
+
+Regards,
+Blockchain Evidence Management Team
+"""
+
+    html_body = f"""
     <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff;">
         <div style="text-align: center; margin-bottom: 20px;">
             <h2 style="color: #06b6d4; margin: 0;">🛡️ EVIDENCE CHAIN</h2>
@@ -56,33 +78,46 @@ def send_otp(email):
     </div>
     """
 
-    api_key = os.getenv("RESEND_API_KEY")
-    
-    # If no API key is provided (e.g. testing locally or before setting up Resend), just log it
-    if not api_key:
-        print(f"\n{'='*40}\n[TESTING MODE] OTP for {email}: {otp}\n{'='*40}\n", flush=True)
-        return True, f"OTP logged to server console (Setup Resend API key to send actual emails)."
+    params = {
+        "from": from_email,
+        "to": [email],
+        "subject": "Evidence Verification System - Login OTP",
+        "text": text_body,
+        "html": html_body,
+    }
 
     try:
-        import requests
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json"
-        }
-        payload = {
-            "from": "Acme <onboarding@resend.dev>", # Replace with your verified domain in production
-            "to": [email],
-            "subject": "Evidence Verification System - Login OTP",
-            "html": html_content
-        }
-        response = requests.post("https://api.resend.com/emails", headers=headers, json=payload, timeout=10)
-        response.raise_for_status()
-        
-        print(f"[EMAIL DISPATCH] OTP email successfully sent via Resend API to {email}")
-        return True, f"OTP sent to {email}."
+        response = resend.Emails.send(params)
+        if not response or (isinstance(response, dict) and response.get("error")):
+            error_detail = response.get("error") if isinstance(response, dict) else "Empty response from Resend API"
+            app.logger.error(
+                "[EMAIL ERROR] Resend API returned an error sending OTP to %s: %s",
+                email,
+                error_detail,
+            )
+            return False, f"Failed to deliver email: {error_detail}"
+
+        email_id = response.get("id") if isinstance(response, dict) else getattr(response, "id", None)
+        app.logger.info(
+            "[EMAIL DISPATCH] OTP email successfully sent via Resend to %s (id=%s)",
+            email,
+            email_id,
+        )
+        return True, f"OTP sent to {email}. Check your inbox."
     except Exception as e:
-        print(f"[EMAIL ERROR] Failed to send email to {email}: {e}")
-        return False, f"Failed to deliver email: {str(e)}"
+        error_code = getattr(e, "code", None)
+        error_type = getattr(e, "error_type", None)
+        error_msg = getattr(e, "message", None) or str(e)
+        app.logger.error(
+            "[EMAIL ERROR] Failed to send OTP email via Resend to %s | exception=%s code=%s error_type=%s message=%s",
+            email,
+            type(e).__name__,
+            error_code,
+            error_type,
+            error_msg,
+            exc_info=True,
+        )
+        return False, f"Failed to deliver email: {error_msg}"
 
 
 # Add entry to audit log blockchain
@@ -238,7 +273,13 @@ def resend_otp():
     session["otp"] = otp
     print(f"[OTP RESEND] New OTP for {email}: {otp}")
 
-    _, msg_status = send_otp(email)
+    sent_ok, msg_status = send_otp(email)
+
+    if not sent_ok:
+        return jsonify({
+            "success": False,
+            "message": msg_status
+        })
 
     return jsonify({
         "success": True,
